@@ -1,524 +1,239 @@
-# Second-Stage Cross-Modal Phrase Reranking for Retrieval-Augmented Radiology Report Generation
+# Choosing the Right Phrases for AI-Written Chest X-ray Reports
 
-This repository contains our research on **second-stage phrase reranking for retrieval-augmented chest X-ray radiology report generation (RRG)**.
+**A system looks up short phrases that fit an X-ray, puts the best ones first, and lets a language model turn them into a report. This project studies the step in the middle: putting the best phrases first.**
 
-Our starting point is the retrieval-augmented paradigm used by **RA-RRG**, where clinically meaningful key phrases are retrieved from a training database and then passed to an LLM to generate a report. We study whether a second-stage reranking step can improve the quality of the retrieved phrases before generation.
+![Framework](assets/framework.png)
 
-The project is intentionally resource-aware: our experiments use the **IU X-Ray / Open-i dataset**, a small train/test setting compared with MIMIC-CXR, frozen pretrained encoders, lightweight trainable components, and **Qwen2.5-7B-Instruct in 4-bit quantization on 2× NVIDIA T4 GPUs**.
+| | |
+|---|---|
+| **Task** | Write the findings section of a chest X-ray report |
+| **Idea** | A small second-stage network reorders 50 candidate phrases while looking at the image |
+| **Data** | IU X-Ray, 3,199 studies with one frontal image each |
+| **Trained parts** | Two small networks. All large models stay frozen. |
+| **Hardware** | Two NVIDIA T4 cards |
 
----
+| Main results on 639 test studies | First stage only | With reranking |
+|---|---|---|
+| Phrase F1, top 5 | 0.104 | **0.172** |
+| Report overlap with the real report (ROUGE-L) | 0.164 | **0.188** |
+| Reports with content one image cannot support | 66.7% | **38.0%** |
+| Real findings still mentioned, top 5 phrases | **57.5%** | 20.4% |
+| Agreement on 5 key findings (CheXbert-5 F1) | **0.268** | 0.157 |
 
-## 1. Research Question
+Reranked reports are closer to the wording of real reports and contain less unsupported content. They also mention fewer of the real findings. [Results](#results) shows both sides.
 
-> **Can a second-stage, image-aware reranker improve the clinical relevance of retrieved key phrases and the downstream quality of retrieval-augmented radiology reports?**
+## Contents
 
-We investigate this question progressively rather than assuming that a more complex reranker is automatically better. Our experiments examine:
+[The question](#the-question) · [Method](#method) · [Results](#results) · [How to run](#how-to-run) · [Files](#files) · [Ideas for changing it](#ideas-for-changing-it) · [Limitations](#limitations) · [Data](#data)
 
-- phrase construction and canonicalization,
-- image-to-phrase retrieval,
-- second-stage candidate reranking,
-- end-to-end report generation,
-- input-agnostic hallucination/faithfulness signals, and
-- ablations that separate the contribution of attention from simple ranking priors.
+## The question
 
----
+A language model that writes a report straight from an image can invent things. One safer way is to first look up short phrases from real reports, such as "no pleural effusion", and let the model write only from those.
 
-## 2. Core Pipeline
+The report can then only be as good as the phrases. The first lookup is fast but rough: good phrases are often somewhere among the 50 candidates, but not at the top.
 
-### Baseline
+> Does a second look at the candidates, with the image in view, improve the phrases and the final report?
 
-```text
-Chest X-ray
-    ↓
-First-stage image-to-phrase retrieval
-    ↓
-Top-M phrases
-    ↓
-Qwen2.5-7B-Instruct
-    ↓
-Generated radiology report
+## Method
+
+| Step | What happens | File |
+|---|---|---|
+| **1. Phrases** | Cut each training report into short phrases and merge near-identical ones | `phrases.py` |
+| **2. Encode** | Three frozen models describe images and phrases as vectors | `encode.py` |
+| **3. First stage** | A small network maps image patches into the phrase space. The 50 closest phrases become candidates. | `retrieval.py` |
+| **4. Second stage** | The reranker scores the 50 candidates and sorts them again | `reranker.py` |
+| **5. Write** | A language model turns the top 10 phrases into a findings section | `generate.py` |
+| **6. Score** | Phrases and reports are compared with the real report | `metrics.py`, `chexbert.py` |
+
+**Models used:** RAD-DINO and BiomedCLIP for images, MPNet for phrases, Qwen2.5-7B-Instruct in 4-bit for writing.
+
+### Inside the reranker
+
+Each candidate phrase enters with its meaning, how common it is, and its rank in the first stage. Then, twice in a row:
+
+1. **Phrases look at each other** (self-attention), for example to notice repeats
+2. **Phrases look at the image** (cross-attention over 196 patches)
+
+Both attention parts sit behind gates that start closed, so the network begins as a simple scorer and opens them only if that helps. It is trained to tell right from wrong phrases and to put right ones first.
+
+Details, formulas and settings: [docs/METHOD.md](docs/METHOD.md).
+
+## Results
+
+All numbers come from the original run on 639 test studies. The tables are also stored as CSV in [results/original_run](results/original_run). The code in this repo is a cleaned-up version of the original notebooks and has not been used for a full new run yet.
+
+### Phrases: more right ones at the top
+
+| Top phrases kept | Precision | Recall | F1 |
+|---|---|---|---|
+| 3 | 0.131 → **0.225** | 0.063 → **0.108** | 0.085 → **0.146** |
+| 5 | 0.117 → **0.193** | 0.094 → **0.155** | 0.104 → **0.172** |
+| 7 | 0.131 → **0.174** | 0.147 → **0.196** | 0.138 → **0.184** |
+| 10 | 0.132 → **0.158** | 0.212 → **0.254** | 0.163 → **0.195** |
+
+*First stage → reranked.*
+
+### Which part of the reranker matters
+
+| Order of the candidates, top 5 | F1 | Studies with an unconfirmed finding | Real findings kept |
+|---|---|---|---|
+| First stage | 0.104 | 98.7% | **0.575** |
+| Most common phrase first | 0.143 | 99.8% | 0.105 |
+| BiomedCLIP similarity | 0.051 | **43.3%** | 0.185 |
+| Vote of similar X-rays | 0.189 | 71.4% | 0.145 |
+| **Reranker, reported run** | 0.172 | 71.7% | 0.204 |
+| Reranker, full (3 seeds) | 0.174 ± 0.003 | 69.0% | 0.233 |
+| Reranker without image | **0.214 ± 0.002** | 62.8% | 0.182 |
+| Reranker without phrase-to-phrase | 0.183 ± 0.005 | 75.3% | 0.225 |
+| Reranker without attention | 0.212 ± 0.002 | 68.1% | 0.181 |
+
+- Reordering helps F1, but the full network is not needed for it. Simpler versions score higher.
+- Looking at the image helps with something else: those versions keep more of the real findings (0.23 against 0.18).
+
+### Reports
+
+| Phrases or method | ROUGE-L | RadGraph | CheXbert-14 | CheXbert-5 | Unsupported content |
+|---|---|---|---|---|---|
+| First stage | 0.164 | 0.135 | 0.304 | **0.268** | 66.7% |
+| First stage + image prior | 0.165 | 0.139 | 0.270 | 0.244 | 64.2% |
+| Vote of similar X-rays | 0.186 | 0.145 | 0.297 | 0.147 | 44.1% |
+| **Reranker** | 0.188 | 0.153 | 0.270 | 0.157 | 38.0% |
+| *No language model:* pick 3 fitting sentences | 0.188 | 0.176 | 0.354 | 0.221 | 46.3% |
+| *No language model:* copy the report of the most similar X-ray | **0.258** | **0.258** | **0.394** | 0.267 | **33.2%** |
+
+| Reranker minus first stage | Difference | 95% interval |
+|---|---|---|
+| ROUGE-L | +0.025 | +0.019 to +0.031 |
+| Unsupported content | −0.286 | −0.338 to −0.233 |
+| CheXbert-14 | −0.034 | −0.079 to +0.009 |
+| CheXbert-5 | −0.111 | −0.164 to −0.062 |
+
+**What this says:**
+
+- Reranking clearly improves wording overlap and reduces unsupported content. The drop is not only caused by shorter reports: among 176 studies with equally long reports it is 71.6% → 39.2%.
+- It lowers agreement on five key findings, because fewer findings are mentioned at all.
+- Copying the report of the most similar X-ray is a strong and simple baseline on this dataset. IU X-Ray has many near-identical normal reports, which favours copying.
+- The first stage is the bottleneck. Its 50 candidates cover only 17% of the real phrases, while the vocabulary could cover 89%.
+
+<details>
+<summary>What the measures mean</summary>
+
+| Measure | Meaning |
+|---|---|
+| Precision, recall, F1 | A phrase counts as right if its meaning is close to a phrase in the real report (MPNet similarity of at least 0.85) |
+| Unconfirmed finding | At least one selected phrase states a finding that the real report does not state |
+| Real findings kept | Share of findings in the real reports that the selected phrases still mention |
+| ROUGE-L | Overlap in wording with the real report |
+| RadGraph | Overlap in medical terms and how they relate |
+| CheXbert-14 / -5 | Agreement on 14 or 5 standard findings, read by a trained labeller |
+| Unsupported content | Share of reports that mention earlier scans, procedures, other views or phone calls, found with keyword rules. Real reports: 31.8%. |
+</details>
+
+Earlier versions and what was learned on the way: [docs/EXPERIMENT_LOG.md](docs/EXPERIMENT_LOG.md).
+
+## How to run
+
+### 1. Set up
+
+Needs Python 3.10 or newer. Tested with Python 3.12.
+
+```bash
+git clone https://github.com/pr0ximaCent/LLM-radiology-Report-Generation.git
+cd LLM-radiology-Report-Generation
+python -m venv .venv
+.venv\Scripts\activate          # Windows
+source .venv/bin/activate       # Linux or macOS
+pip install -r requirements.txt
 ```
 
-### Ours
+For an NVIDIA GPU on Windows, install PyTorch with the command from [pytorch.org](https://pytorch.org/get-started/locally/) first.
 
-```text
-Chest X-ray
-    ↓
-First-stage image-to-phrase retrieval
-    ↓
-Top-50 candidate phrases
-    ↓
-Second-stage reranker
-    ↓
-Top-M phrases
-    ↓
-Qwen2.5-7B-Instruct
-    ↓
-Generated radiology report
+### 2. Check that it works
+
+```bash
+pytest                                            # made-up data, no downloads
 ```
 
-The reranker jointly processes candidate phrase representations and image representations, while also receiving first-stage ranking/frequency features.
+### 3. Get the data
 
----
-
-## 3. Dataset
-
-We use the **IU X-Ray / Open-i** dataset because it was accessible within our compute and data-access constraints.
-
-Current usable setting:
-
-| Split | Studies |
-|---|---:|
-| Train | 2,241 |
-| Validation | 319 |
-| Test | 639 |
-| **Total** | **3,199** |
-
-The split is performed at the `uid` level to avoid overlap between train, validation, and test studies. We use frontal studies for the main experiments.
-
-### Why IU X-Ray?
-
-The main reference systems we build from, including RA-RRG, use MIMIC-CXR at substantially larger scale. Our experiments instead investigate what can be achieved in a smaller-data and lower-compute regime. This changes the absolute benchmark setting, so historical and external benchmark numbers are interpreted as context rather than direct apples-to-apples comparisons.
-
----
-
-## 4. Phrase Construction
-
-### Rule-based extraction
-
-We first extract compact concepts from the FINDINGS section using rules that:
-
-- remove comparison/history terms such as `prior`, `unchanged`, `stable`, `increased`, `decreased`, and similar expressions,
-- preserve clinically meaningful negation,
-- separate normal findings from true negation,
-- remove non-essential severity/laterality modifiers, and
-- reduce report clauses to reusable finding concepts.
-
-This substantially reduces the amount of input-agnostic information passed downstream.
-
-### MPNet semantic deduplication
-
-We then encode candidate phrases using **MPNet (`all-mpnet-base-v2`)** and merge highly similar phrases using cosine similarity. A similarity threshold of **0.92** was used in the main canonicalization workflow.
-
-This helped convert noisy, fragmented phrase extraction into a smaller reusable concept vocabulary.
-
-### Qwen canonicalization experiment
-
-We also explored Qwen-based phrase canonicalization. It produced a stronger retrieval configuration in one experiment, but we did not adopt that version as the final pipeline because we favored the simpler rule-based + semantic-dedup approach for the main study.
-
----
-
-## 5. Image Representation and Retrieval
-
-We evaluated several image-to-phrase retrieval strategies.
-
-### BiomedCLIP baseline
-
-Zero-shot BiomedCLIP retrieval was weak:
-
-```text
-Recall@50 ≈ 0.048
+```bash
+python scripts/download_data.py --studies 60      # reports and 60 images, to try things out
+python scripts/download_data.py                   # everything, about 14 GB
 ```
 
-This motivated a learned retrieval projection.
+No account needed. More in [data/README.md](data/README.md).
 
-### RAD-DINO → MPNet projection
+### 4. Run the three steps
 
-We use **RAD-DINO** as the image encoder and learn a projection into the **MPNet phrase embedding space**.
-
-The retrieval model uses a multi-positive contrastive objective and experiments with false-negative-aware supervision.
-
-One of our strongest early retrieval configurations reached approximately:
-
-```text
-Soft Recall@50  ≈ 0.293
-Exact Recall@50 ≈ 0.168
+```bash
+python -m rrg.run phrases      # encode, retrieve, train the reranker, score phrases
+python -m rrg.run reports      # write reports with the language model
+python -m rrg.run score        # score the reports
 ```
 
-The same retrieval family was later reconfigured as the phrase vocabulary and candidate construction evolved. The latest experiments report approximately:
+| Step | Needs | Writes to `runs/main/` |
+|---|---|---|
+| `phrases` | A GPU helps. Works on a CPU, slowly. | `phrase_scores.csv`, `phrases.json`, trained networks |
+| `reports` | NVIDIA GPU | `reports/*.json` |
+| `score` | CPU is enough | `report_scores.csv` |
 
-```text
-Soft Recall@50 ≈ 0.169
+| Option | Meaning |
+|---|---|
+| `--limit 60` | Use only the first studies |
+| `--epochs 5` | Shorter reranker training (default 30) |
+| `--image-batch 4` | Fewer X-rays at a time (default 32), for computers with little memory |
+| `--seeds 42` | One seed instead of three |
+| `--methods first_stage reranker_full_42` | Write reports only for these |
+| `--chexbert` | Also score with CheXbert, downloads about 1.3 GB |
+| `--carry-negation` | Apply "no" to the whole list it starts, see [Limitations](#limitations) |
+
+RadGraph is not included. It needs its own package and older library versions.
+
+## Files
+
+```
+rrg/
+  config.py         every setting, with the original values as defaults
+  data.py           one frontal image per study, split by study
+  phrases.py        reports -> phrases -> vocabulary
+  observations.py   keyword rules for 14 standard findings
+  encode.py         the three frozen encoders
+  retrieval.py      first stage
+  reranker.py       second stage (start here)
+  baselines.py      simple alternatives to compare with
+  generate.py       phrases -> report
+  metrics.py        phrase and report scores
+  chexbert.py       trained finding labeller
+  run.py            the three steps from the command line
+scripts/            dataset download
+tests/              checks on made-up data
+data/               dataset notes. The data is downloaded, not stored here.
+docs/               method details and experiment log
+notebooks/          an early version of the pipeline
+results/original_run/   result tables as CSV
+assets/             figures
 ```
 
-with a soft oracle ceiling of approximately **0.891**.
-
-The gap between actual retrieval and oracle coverage is one of the clearest findings of the project: **first-stage image-to-phrase retrieval remains a major bottleneck.**
-
-### Global vs. patch retrieval
-
-We evaluated both global RAD-DINO representations and patch-level retrieval. Global retrieval was substantially stronger in an early comparison; later patch-based variants were retained as diagnostic experiments rather than treated as a guaranteed improvement.
-
-### Encoder fusion and pathology prior
-
-We also tested additional retrieval refinements, including encoder fusion and a pathology/classifier prior. The pathology prior did not change latest soft Recall@50:
-
-```text
-Retrieval     = 0.169
-Prior-fused   = 0.169
-Δ             = 0.000
-```
-
-These experiments helped identify that the dominant limitation is candidate coverage rather than simply adding more prior information.
-
----
-
-## 6. Second-Stage Reranker
-
-The reranker receives the **Top-50 candidates** from the first-stage retrieval model.
-
-Conceptually:
-
-```text
-Candidate phrase embeddings
-          +
-Image features
-          +
-First-stage rank/frequency features
-          ↓
-Candidate scoring / reranking
-          ↓
-Top-M phrases
-```
-
-The model family includes:
-
-- candidate projection,
-- self-attention across candidate phrases,
-- cross-attention from candidate phrases to image features,
-- rank/frequency feature fusion, and
-- gated residual branches.
-
-The training objective combines binary classification with a ListNet component.
-
----
-
-## 7. Important Implementation Discovery: Rank-Feature Normalization Bug
-
-Our first reranker experiments underperformed the retrieval baseline. We traced a major implementation inconsistency to the rank feature.
-
-During training, rank normalization used the size of the short labeled candidate list, while evaluation normalized rank over the full candidate list. This meant the model learned a ranking scale that did not match the scale it saw at inference.
-
-We fixed the normalization so training and evaluation used the same candidate-count convention.
-
-This produced our first clear post-fix reranking gain:
-
-| Variant | F1@5 |
-|---|---:|
-| First-stage baseline | 0.195 |
-| Best early `-self` / cross-only | **0.238** |
-| Absolute change | **+0.043** |
-| Relative change | **≈ +22%** |
-
-This was an important milestone. It demonstrated that the second-stage reranking idea could improve phrase selection, while the accompanying ablation showed that **rank + frequency features explained a large portion of the gain**.
-
----
-
-## 8. Phrase-Level Results Across Later Experiments
-
-Our later, internally consistent evaluation gives the following result:
-
-| Top-M | Baseline P | Reranked P | Baseline R | Reranked R | Baseline F1 | Reranked F1 |
-|---:|---:|---:|---:|---:|---:|---:|
-| 3 | 0.131 | **0.225** | 0.063 | **0.108** | 0.085 | **0.146** |
-| 5 | 0.117 | **0.193** | 0.094 | **0.155** | 0.104 | **0.172** |
-| 7 | 0.131 | **0.174** | 0.147 | **0.196** | 0.138 | **0.184** |
-| 10 | 0.132 | **0.158** | 0.212 | **0.254** | 0.163 | **0.195** |
-
-In this configuration, reranking improves precision, recall, and F1 at every tested Top-M.
-
-At M=5:
-
-```text
-F1: 0.104 → 0.172
-Δ:  +0.068
-```
-
-At M=10:
-
-```text
-F1: 0.163 → 0.195
-Δ:  +0.032
-```
-
-The project also contains earlier configurations with different phrase vocabularies and retrieval setups. Those are retained as historical diagnostics and are not treated as directly interchangeable with the latest configuration.
-
----
-
-## 9. Reranker Ablation: What Actually Produced the Gain?
-
-The latest three-seed ablation is:
-
-| Variant | F1@5 |
-|---|---:|
-| Full self + cross | 0.174 ± 0.003 |
-| Cross only | 0.183 ± 0.005 |
-| Text only (`-cross`) | **0.214 ± 0.002** |
-| MLP only (`-self -cross`) | **0.212 ± 0.001** |
-| First-stage baseline | 0.104 |
-
-This gives us an important methodological finding:
-
-> The **reranking stage** is consistently useful relative to the first-stage baseline, but the full self-attention + cross-attention architecture is not required to obtain the gain.
-
-The results also reinforce the earlier post-fix finding that **simple rank/frequency information is a major source of the improvement**.
-
-We therefore treat cross-modal attention as one explored mechanism inside the reranker rather than claiming that attention alone explains the performance gain.
-
----
-
-## 10. End-to-End Report Generation
-
-For final report generation we use **Qwen2.5-7B-Instruct in 4-bit quantization**.
-
-The latest controlled experiment was run on the same 639-study test set for baseline, reranked, and prior-fused conditions.
-
-### Latest ROUGE-L
-
-| Condition | ROUGE-L |
-|---|---:|
-| Baseline | 0.163680 |
-| Reranked | **0.188319** |
-| Prior-fused | 0.164750 |
-| Reranked − baseline | **+0.024639** |
-| Relative change | **≈ +15.1%** |
-
-Our peak ROUGE-L in this project is therefore **0.1883**.
-
-This remains distinct from external RA-RRG results, such as the reported **26.3 ROUGE-L** on its frontal MIMIC-CXR setting, because the datasets, splits, retrieval formulations, phrase construction, and generation protocols differ substantially. fileciteturn49file3
-
-We use the external number as methodological context rather than as an apples-to-apples benchmark.
-
----
-
-## 11. Faithfulness / Input-Agnostic Hallucination Analysis
-
-One of our extensions is to explicitly measure **input-agnostic information** in generated reports.
-
-The analysis is inspired by the same clinical concern emphasized in recent factual RRG work: a single image cannot justify information such as unsupported prior comparisons, procedures, communications, or view references.
-
-Our latest diagnostic gives:
-
-| Diagnostic | Baseline | Reranked | Absolute change |
-|---|---:|---:|---:|
-| ANY input-agnostic category | 0.667 | **0.380** | **−0.287** |
-| `view` category | 0.648 | **0.376** | **−0.272** |
-
-Thus the latest reranked reports show a substantial reduction in detected input-agnostic content.
-
-We interpret this as a **faithfulness-oriented diagnostic**, not as definitive clinical ground truth. The reranked reports are also somewhat shorter and more templated, so omission and compression can contribute to the reduction. This is why we report the diagnostic together with ROUGE-L and phrase-level retrieval rather than treating it as a stand-alone measure of clinical correctness.
-
-For comparison, LLM-RG4 introduced an explicit quantitative hallucination metric based on the percentage of reports containing input-agnostic information; in its conventional single-view setting it reported a hallucination rate of about **1.4%** for its model. fileciteturn48file0L385-L390
-
-Our contribution in this project is to add a similar **quantitative faithfulness-oriented evaluation dimension to a retrieval-based RRG pipeline**, alongside the retrieval and generation metrics.
-
----
-
-## 12. Generation-Control Experiments
-
-We also tested generation settings because the LLM can otherwise dominate the downstream result.
-
-### Aggressive repetition control
-
-A more aggressive decoding configuration produced malformed, non-English, and JSON-like outputs and reduced ROUGE-L to approximately:
-
-```text
-ROUGE-L ≈ 0.028
-```
-
-We therefore rolled back to the more stable decoding configuration used in the final controlled comparison.
-
-### Indication injection
-
-We experimented with injecting the IU indication into the generation prompt. This increased `view` references and did not provide the expected benefit, so we reverted the change.
-
-These experiments reinforced an important methodological principle: **generation settings must be held constant when comparing baseline and reranked retrieval.**
-
----
-
-## 13. Why Our Resource-Constrained Setup Matters
-
-The reference systems motivating this work were designed around much larger datasets and compute budgets. For example, RA-RRG reports training on hundreds of thousands of MIMIC-CXR images and evaluates large-scale multimodal retrieval and RAG configurations. fileciteturn46file0L397-L430
-
-We instead worked with:
-
-- **3,199 usable IU studies**,
-- **2,241 training studies**,
-- **2× NVIDIA T4 GPUs**,
-- frozen pretrained encoders,
-- lightweight trainable projection/reranking modules, and
-- **Qwen2.5-7B in 4-bit quantization**.
-
-This constrained setting motivated several design choices:
-
-1. We reused strong pretrained medical representations instead of training large vision-language encoders from scratch.
-2. We separated retrieval and reranking so expensive cross-modal computation is applied only to the Top-50 candidates.
-3. We used a lightweight open model for report generation instead of relying on very large closed models.
-4. We focused on diagnosing the bottleneck and isolating the value of reranking instead of attempting to reproduce every component of a full MIMIC-scale pipeline.
-
-Our results show that a useful second-stage retrieval refinement can still be studied and quantified under substantially lower computational requirements.
-
----
-
-## 14. Relationship to RA-RRG
-
-RA-RRG provides the main methodological starting point for our work. It explicitly argues that accurate key-phrase retrieval is central to RRG and uses phrase extraction to remove comparison-related information before generation. fileciteturn46file0L67-L98
-
-Our experiments extend that retrieval-augmented idea in a different direction:
-
-```text
-RA-RRG-style retrieval
-        ↓
-Top-K candidate phrases
-        ↓
-NEW: second-stage reranking
-        ↓
-Top-M image-relevant phrases
-        ↓
-LLM generation
-```
-
-The key research question is therefore not whether retrieval-augmented RRG is useful in general, but whether **candidate refinement after first-stage retrieval can further improve the information supplied to the generator**.
-
----
-
-## 15. Relationship to LLM-RG4
-
-LLM-RG4 is particularly relevant to our faithfulness analysis because it explicitly distinguishes information that is inferable from the available input from input-agnostic content and reports a dedicated hallucination metric. fileciteturn48file0L33-L43 fileciteturn48file0L385-L390
-
-Our setting differs in two important ways:
-
-- We operate a **retrieval-augmented** pipeline rather than training the LLM-RG4 architecture.
-- Our hallucination diagnostic is used to analyze generated reports produced from retrieved phrases, allowing us to ask whether improved candidate selection changes the amount of input-agnostic information produced downstream.
-
-This creates a complementary evaluation perspective: **retrieval quality, report quality, and faithfulness can be examined together.**
-
----
-
-## 16. What We Learned
-
-Our experiments lead to four main findings.
-
-### Finding 1 — Phrase construction strongly controls retrieval quality
-
-Canonicalization and semantic deduplication substantially changed the reuse and retrievability of clinical concepts. The quality of the phrase database is therefore a first-order design choice.
-
-### Finding 2 — First-stage retrieval remains the main bottleneck
-
-The gap between actual Recall@50 and the soft oracle ceiling shows that much clinically relevant information remains present in the database but is not reached by the image-to-phrase retriever.
-
-### Finding 3 — Second-stage reranking improves candidate selection
-
-After correcting the rank-feature normalization bug, the reranker produced clear phrase-level improvements, and the latest configuration improves precision, recall, and F1 at M=3, 5, 7, and 10.
-
-### Finding 4 — The simplest reranking signals explain much of the gain
-
-Our ablations show that text/rank/frequency-aware variants can match or exceed the full self+cross architecture. This indicates that the important contribution is **candidate refinement after retrieval**, not necessarily architectural complexity.
-
----
-
-## 17. Current Best Results at a Glance
-
-| Component | Baseline / reference | Our result | Betterment observed |
-|---|---:|---:|---|
-| Zero-shot image retrieval | BiomedCLIP ≈ 0.048 Recall@50 | RAD-DINO→MPNet ≈ **0.293 soft Recall@50** (early best) | Learned medical image→phrase alignment substantially improved retrieval |
-| Early reranking milestone | 0.195 F1@5 | **0.238 F1@5** | **+0.043 absolute / ≈22% relative** |
-| Latest phrase retrieval, M=5 | 0.104 F1 | **0.172 F1** | **+0.068 absolute** |
-| Latest phrase retrieval, M=10 | 0.163 F1 | **0.195 F1** | **+0.032 absolute** |
-| Latest report generation | 0.163680 ROUGE-L | **0.188319** | **+0.024639 / ≈15.1% relative** |
-| Latest input-agnostic diagnostic | 0.667 | **0.380** | **−0.287 absolute** |
-| Latest `view` diagnostic | 0.648 | **0.376** | **−0.272 absolute** |
-| Retrieval ceiling | Actual soft Recall@50 0.169 | Soft oracle ≈ **0.891** | Large recoverable retrieval gap remains |
-
----
-
-## 18. Reproducibility
-
-The main experiment is designed around the following fixed components:
-
-```text
-Dataset: IU X-Ray / Open-i
-Split: UID-level 70/10/20
-Image encoder: RAD-DINO
-Text encoder: MPNet all-mpnet-base-v2
-Candidate pool: Top-50
-Reranker: lightweight second-stage scorer
-Generator: Qwen2.5-7B-Instruct, 4-bit
-Test studies: 639
-Main seeds: 42 for the primary configuration; multi-seed reranker ablations
-```
-
-### Reproducing the experiment
-
-1. Prepare the IU X-Ray dataset in the expected directory structure.
-2. Install the Python dependencies listed in the environment file / notebook.
-3. Run data loading and UID-level splitting.
-4. Build canonical phrase vocabulary and MPNet embeddings.
-5. Encode images with RAD-DINO and cache features.
-6. Train the image→phrase projection.
-7. Build Top-50 retrieval candidates.
-8. Train the second-stage reranker.
-9. Generate baseline and reranked reports with the same Qwen prompt and decoding configuration.
-10. Evaluate phrase retrieval, ROUGE-L, and the input-agnostic faithfulness diagnostic.
-
-Cached features and generated reports can be reused to avoid unnecessary GPU recomputation.
-
----
-
-## 19. Repository Structure
-
-A suggested organization is:
-
-```text
-.
-├── README.md
-├── notebooks/
-│   └── ranker-17-sept-11pm.ipynb
-├── src/
-│   ├── data.py
-│   ├── phrase_extraction.py
-│   ├── retrieval.py
-│   ├── reranker.py
-│   ├── generation.py
-│   └── evaluation.py
-├── configs/
-│   └── experiment.yaml
-├── results/
-│   ├── phrase_retrieval/
-│   ├── report_generation/
-│   └── ablations/
-└── docs/
-    └── experiment_record.md
-```
-
-The exact folder layout can be adapted to the final repository structure.
-
----
-
-## 20. Citation
-
-If you use this work, please cite the project paper once available.
-
-Relevant starting points for this research include:
-
-**RA-RRG — Leveraging LLMs for Multimodal Retrieval-Augmented Radiology Report Generation via Key Phrase Extraction**
-
-```text
-https://arxiv.org/abs/2504.07415
-```
-
-**LLM-RG4 — Flexible and Factual Radiology Report Generation across Diverse Input Contexts**
-
-```text
-https://arxiv.org/abs/2412.12001
-```
-
----
-
-## 21. Status
-
-This repository documents an ongoing experimental study. The current results establish a clear second-stage reranking signal, a measurable downstream ROUGE-L improvement, and a quantitative input-agnostic faithfulness diagnostic under a resource-constrained IU X-Ray setting.
-
-The strongest current interpretation is that **retrieval candidate refinement is useful, while first-stage retrieval coverage and simple rank/frequency priors remain important limiting factors**.
-
-The code and experiment record should therefore be read as a research study of **retrieval quality, candidate refinement, and downstream faithfulness**, rather than as a claim that a single architectural component explains every observed improvement.
+## Ideas for changing it
+
+| Idea | Where |
+|---|---|
+| Improve the first stage, the largest gap | `retrieval.py`: loss, targets, number of patches |
+| Repeat everything with `--carry-negation` | Changes training targets and scores, so compare within one setting |
+| Reward keeping findings, not only phrase matches | `rerank_loss` in `reranker.py` |
+| Start from the most similar report and correct it with phrases | `copy_nearest_report` in `baselines.py` |
+| Try another language model | `generator` in `config.py` |
+| Use a larger dataset, such as MIMIC-CXR | A new loader in `data.py` with the same columns |
+
+## Limitations
+
+- **Lists after "no".** Reports are cut at every comma, as in the original run. In "No consolidation, pneumothorax, or effusion" only the first item keeps its "no". The other items then look like findings that are present, which affects training targets, phrase scores and the phrases given to the language model. `--carry-negation` applies the "no" to the whole list. The results above were made without it.
+- **Fewer findings.** Reranked reports leave out more real findings. For a medical use, that matters more than wording.
+- **Rules, not doctors.** Findings and unsupported content are found with keyword rules. No radiologist rated the reports.
+- **Small and mostly normal data.** 3,199 studies from one source. Results may not carry over.
+- **Threshold.** With a stricter phrase match (0.90 instead of 0.85), the reranker no longer beats the first stage.
+- This is a research project, not a medical tool.
+
+## Data
+
+[IU X-Ray, also called Open-i](https://www.kaggle.com/datasets/raddar/chest-xrays-indiana-university), CC BY-NC-ND 4.0: non-commercial use, no sharing of changed versions. It is not stored in this repo.
