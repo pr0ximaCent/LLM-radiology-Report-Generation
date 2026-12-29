@@ -1,0 +1,16 @@
+torch>=2.2
+numpy>=1.26
+pandas>=2.0
+scikit-learn>=1.4
+pillow>=10.0
+pytest>=8.0
+# image and text encoders
+transformers>=4.45
+sentence-transformers>=3.0
+open_clip_torch>=2.24
+# report writing (needs an NVIDIA GPU)
+accelerate>=0.33
+bitsandbytes>=0.46.1
+# scoring
+rouge-score>=0.1.2
+huggingface_hub>=0.24
