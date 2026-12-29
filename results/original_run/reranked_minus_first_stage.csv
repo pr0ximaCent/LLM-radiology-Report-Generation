@@ -1,0 +1,6 @@
+measure,difference,low_95,high_95
+rouge_l,0.0246,0.0189,0.0309
+unsupported_any,-0.2864,-0.3380,-0.2332
+chexbert_f1_14,-0.0335,-0.0787,0.0088
+chexbert_f1_5,-0.1105,-0.1642,-0.0622
+abnormal_recall,-0.1607,-0.2153,-0.1053

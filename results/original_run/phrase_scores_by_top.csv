@@ -1,0 +1,5 @@
+top,baseline_precision,baseline_recall,baseline_f1,baseline_ungrounded_studies,reranked_precision,reranked_recall,reranked_f1,reranked_ungrounded_studies
+3,0.131,0.063,0.085,0.945,0.225,0.108,0.146,0.513
+5,0.117,0.094,0.104,0.987,0.193,0.155,0.172,0.717
+7,0.131,0.147,0.138,0.992,0.174,0.196,0.184,0.853
+10,0.132,0.212,0.163,0.997,0.158,0.254,0.195,0.941

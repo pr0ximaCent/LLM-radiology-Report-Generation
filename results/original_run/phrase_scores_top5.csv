@@ -1,0 +1,11 @@
+method,seeds,precision,recall,f1,ungrounded_studies,claimed_findings,supported_findings,findings_kept
+first_stage,1,0.117,0.094,0.104,0.987,2260,223,0.575
+reranker_full (reported run),1,0.193,0.155,0.172,0.717,1207,93,0.204
+frequency,1,0.161,0.129,0.143,0.998,1967,57,0.105
+biomedclip,1,0.057,0.046,0.051,0.433,593,90,0.185
+neighbour_vote,1,0.212,0.170,0.189,0.714,1113,75,0.145
+prior_fused,1,0.118,0.095,0.105,0.987,2275,223,0.575
+reranker_full,3,0.195,0.157,0.174,0.690,1076.7,102.7,0.233
+reranker_text_only,3,0.240,0.193,0.214,0.628,903.7,81.0,0.182
+reranker_image_only,3,0.205,0.165,0.183,0.753,1231.7,101.3,0.225
+reranker_mlp_only,3,0.238,0.192,0.212,0.681,962.3,79.0,0.181
